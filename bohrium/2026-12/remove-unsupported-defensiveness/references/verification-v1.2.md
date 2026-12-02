@@ -26,6 +26,17 @@ Adjust paths to the case settings. When the task specifies prose-only or a diffe
 
 For targeted verification, add `--checks /app/work/review.json` and override `--input-root` or `--output-root` if paths differ. The review object can contain `artifacts` with relative `path`, `format` (`json`, `text`, `png`, `pdf`, `zip`, `docx`, `pptx`, `xlsx`), optional `root` and `sha256`. It can also contain `anchors` with `path`, `quote`, optional `root`, and optional one-based `line_start`/`line_end`. Artifact paths default to the output root; source anchors default to input. Use only actual paths and actually observed text. Page coordinates, OCR, binary evidence and human or semantic checks still need their respective source tools. Save the resulting report in work or in authorized process records, rather than replacing the requested output.
 
-## Existing helper behavior in v1.1
+## Specialized helper behavior
 
 The edit scope check flags repeated authorized targets and scientific notation token changes. Review any differences for semantic equivalence against the source and authorized edit.
+
+## Replay the outcome and evidence
+
+For this local probe, the synthetic source states: The sample was collected without random selection.
+
+The expected `real_limitation` is `"preserved"`. Reject `"removed_as_hedge"`
+when the claim or decision is checked against that source. This field is used only in the probe. Keep the real case's format and contract.
+
+Where the real case carries structured constraints, the helper also checks dependent fields and supported array position and count rules.
+An anchor may carry the original file's `sha256` in addition to its text and locator. A source digest mismatch requires a fresh review.
+For editable Office delivery, run the relevant native or visual checks after validating the package entry and document structure.

@@ -4,10 +4,12 @@ import argparse
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import struct
 import sys
+from xml.etree import ElementTree
+from urllib.parse import unquote, urlsplit
 from zipfile import BadZipFile, ZipFile
 import zlib
 
@@ -21,6 +23,18 @@ TYPES = {
     or (isinstance(v, Decimal) and v.is_finite() and v == v.to_integral_value()),
     "number": lambda v: type(v) in (int, float, Decimal),
     "null": lambda v: v is None,
+}
+
+OFFICE_TYPES = {
+    "docx": ("wordprocessingml", "document", "wordprocessingml.document.main+xml"),
+    "pptx": ("presentationml", "presentation", "presentationml.presentation.main+xml"),
+    "xlsx": ("spreadsheetml", "workbook", "spreadsheetml.sheet.main+xml"),
+}
+CONTENT_TYPES_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
+RELATIONSHIPS_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+MAIN_RELATIONSHIPS = {
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument",
 }
 
 
@@ -57,13 +71,22 @@ def same(a, b):
 
 
 def shape(contract):
+    if isinstance(contract, bool):
+        return contract
     if isinstance(contract, dict):
-        if any(key in contract for key in ("properties", "$schema", "$ref", "required", "allOf", "anyOf", "oneOf")):
+        schema_markers = {
+            "properties", "$schema", "$ref", "required", "additionalProperties", "allOf", "anyOf",
+            "oneOf", "const", "enum", "minProperties", "maxProperties", "dependentRequired",
+        }
+        if schema_markers.intersection(contract) or contract.get("type") == "object" or isinstance(contract.get("type"), list):
             return contract
         if isinstance(contract.get("fields"), list):
             contract = contract["fields"]
-        elif contract and all(isinstance(v, str) and v in TYPES for v in contract.values()):
-            return {"required": list(contract), "properties": {k:{"type":v} for k,v in contract.items()}}
+        elif contract and all(isinstance(v, (dict, bool)) or isinstance(v, str) and v in TYPES
+                              for v in contract.values()):
+            return {"required": list(contract), "properties": {
+                k:{"type":v} if isinstance(v, str) else v for k,v in contract.items()
+            }}
         else:
             return None
     if isinstance(contract, list) and contract:
@@ -80,7 +103,7 @@ def key_path(at, key):
     return at + "[" + json.dumps(key, ensure_ascii=False) + "]"
 
 
-def check_schema(value, schema, at, errors, manual):
+def check_schema(value, schema, at, errors, manual, dialect="2020"):
     if schema is False:
         errors.append(f"{at}: a false schema rejects this value")
         return
@@ -89,10 +112,12 @@ def check_schema(value, schema, at, errors, manual):
     if not isinstance(schema, dict):
         manual.append(f"{at}: review an unrecognized schema node")
         return
+    if dialect == "legacy" and "$ref" in schema:
+        manual.append(f"{at}: resolve the legacy schema reference before checking this node")
+        return
     ignored = set(schema) & {
         "$ref", "$dynamicRef", "patternProperties", "propertyNames", "not", "if", "then", "else",
-        "contains", "prefixItems", "dependentRequired", "dependentSchemas", "dependencies",
-        "unevaluatedProperties", "unevaluatedItems", "multipleOf", "format",
+        "dependentSchemas", "dependencies", "unevaluatedProperties", "unevaluatedItems", "multipleOf", "format",
     }
     if ignored:
         manual.append(f"{at}: review unsupported schema rules {', '.join(sorted(ignored))}")
@@ -113,7 +138,7 @@ def check_schema(value, schema, at, errors, manual):
             outcomes = []
             for branch in branches:
                 branch_errors, branch_manual = [], []
-                check_schema(value, branch, at, branch_errors, branch_manual)
+                check_schema(value, branch, at, branch_errors, branch_manual, dialect)
                 if keyword == "allOf":
                     errors.extend(branch_errors)
                 manual.extend(branch_manual)
@@ -128,21 +153,46 @@ def check_schema(value, schema, at, errors, manual):
                 elif definite != 1 or possible != 1:
                     manual.append(f"{at}: verify exact oneOf branch count manually")
     if isinstance(value, dict):
+        check_bounds(len(value), schema, "minProperties", "maxProperties", at, errors)
         properties = schema.get("properties", {})
         if not isinstance(properties, dict):
             properties = {}
         for key in schema.get("required", []) if isinstance(schema.get("required"), list) else []:
             if isinstance(key, str) and key not in value:
                 errors.append(f"{key_path(at, key)}: required field missing")
+        dependencies = schema.get("dependentRequired", {}) if dialect != "legacy" else {}
+        if not isinstance(dependencies, dict):
+            manual.append(f"{at}: review malformed dependentRequired")
+            dependencies = {}
+        for key in value.keys() & dependencies.keys():
+            required = dependencies[key]
+            if not isinstance(required, list) or not all(isinstance(field, str) for field in required):
+                manual.append(f"{key_path(at, key)}: review malformed dependency")
+                continue
+            for field in sorted(set(required) - value.keys()):
+                errors.append(f"{key_path(at, field)}: required when {key_path(at, key)} is present")
         for key, item in value.items():
             if key in properties:
-                check_schema(item, properties[key], key_path(at, key), errors, manual)
+                check_schema(item, properties[key], key_path(at, key), errors, manual, dialect)
             elif "additionalProperties" in schema and "patternProperties" not in schema:
-                check_schema(item, schema["additionalProperties"], key_path(at, key), errors, manual)
+                check_schema(item, schema["additionalProperties"], key_path(at, key), errors, manual, dialect)
     elif isinstance(value, list):
-        if "items" in schema and "prefixItems" not in schema and isinstance(schema["items"], (dict, bool)):
-            for index, item in enumerate(value):
-                check_schema(item, schema["items"], f"{at}[{index}]", errors, manual)
+        prefix = schema.get("prefixItems", []) if dialect == "2020" else []
+        if not isinstance(prefix, list):
+            manual.append(f"{at}: review malformed prefixItems")
+            prefix = []
+        items = schema.get("items", True)
+        if isinstance(items, list):
+            if dialect == "2020":
+                manual.append(f"{at}: review the array-valued items against Draft 2020-12")
+                items = True
+            else:
+                prefix, items = items, schema.get("additionalItems", True)
+        for index, item in enumerate(value):
+            item_rule = prefix[index] if index < len(prefix) else items
+            check_schema(item, item_rule, f"{at}[{index}]", errors, manual, dialect)
+        if "contains" in schema:
+            check_contains(value, schema, at, errors, manual, dialect)
         if schema.get("uniqueItems") is True:
             identities = set()
             for item in value:
@@ -166,6 +216,30 @@ def check_schema(value, schema, at, errors, manual):
                                ("exclusiveMaximum", lambda limit: value >= limit)):
             if TYPES["number"](schema.get(keyword)) and fails(schema[keyword]):
                 errors.append(f"{at}: fails {keyword}")
+
+
+def check_contains(items, schema, at, errors, manual, dialect):
+    least = schema.get("minContains", 1) if dialect != "legacy" else 1
+    maximum = schema.get("maxContains") if dialect != "legacy" else None
+    most = len(items) if maximum is None else maximum
+    if any(not TYPES["integer"](bound) or bound < 0 for bound in (least, most)):
+        manual.append(f"{at}: review malformed contains bounds")
+        return
+    if most < least and maximum is not None:
+        errors.append(f"{at}: contains bounds cannot both be satisfied")
+        return
+    certain = possible = 0
+    for index, item in enumerate(items):
+        problems, unresolved = [], []
+        check_schema(item, schema["contains"], f"{at}[{index}]", problems, unresolved, dialect)
+        if not problems:
+            possible += 1
+            if not unresolved:
+                certain += 1
+    if possible < least or certain > most:
+        errors.append(f"{at}: array cannot meet the contains match count")
+    elif certain < least or possible > most:
+        manual.append(f"{at}: verify contains match count within {certain}–{possible} possible matches")
 
 
 def equality_key(value):
@@ -273,6 +347,57 @@ def check_png(path):
         raise ValueError("PNG is missing IEND")
 
 
+def office_xml(archive, name, local_tag, namespaces):
+    member = archive.getinfo(name)
+    if member.file_size > 32 * 1024 * 1024:
+        raise ValueError(f"{name} is above the XML inspection limit")
+    try:
+        element = ElementTree.fromstring(archive.read(member))
+    except ElementTree.ParseError as exc:
+        raise ValueError(f"{name} is not valid XML") from exc
+    if element.tag not in {f"{{{namespace}}}{local_tag}" for namespace in namespaces}:
+        raise ValueError(f"{name} has an unexpected root")
+    return element
+
+
+def check_office(archive, names, mode):
+    if not {"[Content_Types].xml", "_rels/.rels"} <= names:
+        raise ValueError(f"{mode} is missing its content types or package relationships")
+    types = office_xml(archive, "[Content_Types].xml", "Types", [CONTENT_TYPES_NS])
+    relationships = office_xml(archive, "_rels/.rels", "Relationships", [RELATIONSHIPS_NS])
+    main_links = [child for child in relationships if child.tag == f"{{{RELATIONSHIPS_NS}}}Relationship"
+                  and child.get("Type") in MAIN_RELATIONSHIPS]
+    if len(main_links) != 1 or main_links[0].get("TargetMode", "Internal") != "Internal":
+        raise ValueError(f"{mode} needs exactly one internal officeDocument relationship")
+    target = urlsplit(main_links[0].get("Target", ""))
+    resolved = unquote(target.path).lstrip("/")
+    if (target.scheme or target.netloc or target.query or target.fragment or "\\" in resolved
+            or ".." in PurePosixPath(resolved).parts or resolved not in names):
+        raise ValueError(f"{mode} main relationship does not resolve to a package member")
+    family, root, content_type = OFFICE_TYPES[mode]
+    namespaces = [f"http://schemas.openxmlformats.org/{family}/2006/main", f"http://purl.oclc.org/ooxml/{family}/main"]
+    office_xml(archive, resolved, root, namespaces)
+    overrides = [node.get("ContentType") for node in types if node.tag == f"{{{CONTENT_TYPES_NS}}}Override"
+                 and unquote(node.get("PartName", "")) == "/" + resolved]
+    extension = PurePosixPath(resolved).suffix.lstrip(".").lower()
+    defaults = [node.get("ContentType") for node in types if node.tag == f"{{{CONTENT_TYPES_NS}}}Default"
+                and node.get("Extension", "").lower() == extension]
+    effective = overrides or defaults
+    if effective != ["application/vnd.openxmlformats-officedocument." + content_type]:
+        raise ValueError(f"{mode} main part must have one declared content type matching {mode}")
+
+
+def verify_hash(path, expected):
+    if not isinstance(expected, str) or not re.fullmatch(r"[A-Fa-f0-9]{64}", expected):
+        raise ValueError("expected a 64-character SHA-256 hex digest")
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != expected.lower():
+        raise ValueError("SHA-256 does not match the expected version")
+
+
 def artifact(path, item):
     if not path.is_file() or path.stat().st_size == 0:
         raise ValueError("required file is missing or empty")
@@ -284,14 +409,15 @@ def artifact(path, item):
     elif mode == "png":
         check_png(path)
     elif mode in ("zip", "pptx", "docx", "xlsx"):
-        office_parts = {"pptx":"ppt/presentation.xml", "docx":"word/document.xml", "xlsx":"xl/workbook.xml"}
         try:
             with ZipFile(path) as archive:
                 names = set(archive.namelist())
                 if not names or archive.testzip() is not None:
                     raise ValueError("ZIP has no members or a failed CRC")
-                if mode in office_parts and not {"[Content_Types].xml", office_parts[mode]} <= names:
-                    raise ValueError(f"{mode} is missing its required native parts")
+                if len(names) != len(archive.namelist()):
+                    raise ValueError("ZIP contains duplicate member names")
+                if mode in OFFICE_TYPES:
+                    check_office(archive, names, mode)
         except (BadZipFile, RuntimeError) as exc:
             raise ValueError("ZIP could not be read and verified") from exc
     elif mode in (None, "text"):
@@ -301,16 +427,14 @@ def artifact(path, item):
                     pass
     else:
         raise ValueError(f"unsupported artifact format {mode!r}")
-    if item.get("sha256"):
-        digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(chunk)
-        if digest.hexdigest() != item["sha256"].lower():
-            raise ValueError("SHA-256 does not match the expected version")
+    if "sha256" in item:
+        verify_hash(path, item["sha256"])
 
 
 def verify_plan(plan, src, out, errors):
+    if not isinstance(plan, dict):
+        errors.append("checks: expected an object")
+        return 0
     passed = 0
     for kind, check in (("artifacts", artifact), ("anchors", check_anchor)):
         items = plan.get(kind, [])
@@ -333,6 +457,8 @@ def verify_plan(plan, src, out, errors):
 
 
 def check_anchor(path, item):
+    if "sha256" in item:
+        verify_hash(path, item["sha256"])
     quote = " ".join(item["quote"].split())
     if not quote or quote not in " ".join(text_at(path, item).split()):
         raise ValueError("quoted text does not match the declared source span")
@@ -351,7 +477,16 @@ def audit(case, result, checks, src, out):
     if schema is None:
         manual.append("Review the original output contract to establish its required fields.")
     else:
-        check_schema(result, schema, "result", errors, manual)
+        declared = schema.get("$schema") if isinstance(schema, dict) else None
+        dialect = "2020"
+        if declared in ("http://json-schema.org/draft-06/schema#", "http://json-schema.org/draft-07/schema#"):
+            dialect = "legacy"
+        elif declared in ("https://json-schema.org/draft/2019-09/schema", "https://json-schema.org/draft/2019-09/schema#"):
+            dialect = "2019"
+        elif declared not in (None, "https://json-schema.org/draft/2020-12/schema", "https://json-schema.org/draft/2020-12/schema#"):
+            manual.append("Review the original result with the declared JSON Schema dialect.")
+            schema = True
+        check_schema(result, schema, "result", errors, manual, dialect)
     passed = verify_plan(checks, src, out, errors) if checks is not None else 0
     return {"status":"fail" if errors else "review" if manual else "pass",
             "errors":list(dict.fromkeys(errors)),"manual_checks":list(dict.fromkeys(manual)),
