@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 
 
-TOKEN = re.compile(r"(?<![\w.])[-+−]?\d+(?:[.,]\d+)*(?:\s*(?:%|°\s*[CF]|mm|cm|kg|mg|mL|dB|K|Hz|ms)(?!\w))?|\[[0-9,– -]+\]")
+TOKEN = re.compile(r"\[[0-9,;– -]+\]|(?<![\w.])[-+−]?\d+(?:[.,]\d+)*(?:[eE][-+−]?\d+|\s*[×x]\s*10(?:\^[-+−]?\d+|[⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹]+))?(?:\s*(?:%|°\s*[CF]|mm|cm|kg|mg|µg|μg|mL|dB|K|GHz|MHz|Hz|ms)(?!\w))?")
 
 
 def examine(payload):
@@ -17,6 +17,7 @@ def examine(payload):
     missing = sorted(set(expected) - counts.keys())
     unexpected = sorted(counts.keys() - set(expected))
     duplicate = sorted(identity for identity, count in counts.items() if count > 1)
+    repeated_targets = sorted(identity for identity, count in Counter(expected).items() if count > 1)
     locked_changes = sorted(
         row["id"] for row in payload.get("locked_pairs", []) if row["before"] != row["after"]
     )
@@ -31,8 +32,9 @@ def examine(payload):
                 token_differences.append({"id": row["id"], "lost": list((before-after).elements()),
                                           "gained": list((after-before).elements())})
     return {
-        "scope_ok": not (missing or unexpected or duplicate or locked_changes or bad_labels),
+        "scope_ok": not (missing or unexpected or duplicate or repeated_targets or locked_changes or bad_labels),
         "missing": missing, "unexpected": unexpected, "duplicate": duplicate,
+        "repeated_authorized_ids": repeated_targets,
         "locked_changes": locked_changes, "bad_labels": bad_labels,
         "token_differences_to_review": token_differences,
     }

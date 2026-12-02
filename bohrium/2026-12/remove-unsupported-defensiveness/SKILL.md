@@ -32,3 +32,7 @@ Use the original delivery fields and paths. If the contract permits companions, 
 
 - Verify no edit introduced an unobserved deficit, overstated causality or weakened a genuine condition.
 - Preserve every negative/null judgment whose scope affects the central finding. Test that protected content outside the range matches.
+
+## Evidence and delivery check
+
+Use the assigned draft and current edit permission to isolate unsupported rhetorical retreats. Compare against actual research records and preserve meaningful limits, negative results, edit location and earlier text. Permit no change when warranted. Read [the task-specific verification page](references/verification-v1.1.md) when the relevant ambiguity arises or before finalizing. If the task supplies a JSON result contract, use the bundled check on the actual result when useful. Keep the prescribed delivery format, and record unresolved scientific or tool checks explicitly.
